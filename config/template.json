@@ -3520,6 +3520,7 @@
       "MineSilver": 1,
       "DefaultOre": "Silver",
       "WorkerFilter": "WorkerJuu",
+      "MinCoal": 0,
       "MinCopper": 50,
       "MinAluminium": 50,
       "MinIron": 50,
@@ -3533,7 +3534,8 @@
       "WorkerFilter": "WorkerJuu",
       "MinElegant": 50,
       "MinPractical": 50,
-      "MinSelected": 50
+      "MinSelected": 50,
+      "MinRaw": 0
     },
     "Storage": {
       "Storage": {}
