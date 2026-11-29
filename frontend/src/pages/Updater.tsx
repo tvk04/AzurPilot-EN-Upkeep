@@ -2,15 +2,16 @@
  * @fileoverview 系统版本更新与 Git 提交历史检查页面。
  */
 
-import { useCallback, useState } from 'react'
-import { useOutletContext } from 'react-router-dom'
-import { ArrowDown, ArrowUp, Check, CircleAlert, Copy, Download, GitBranch, GitCommitHorizontal, RefreshCw, TriangleAlert, X } from 'lucide-react'
+import { useCallback, useEffect, useState } from 'react'
+import { useNavigate, useOutletContext } from 'react-router-dom'
+import { ArrowDown, ArrowUp, Check, CircleAlert, Copy, Download, ExternalLink, GitBranch, GitCommitHorizontal, RefreshCw, Settings, TriangleAlert, X } from 'lucide-react'
 import { api } from '../api/client'
 import type { UpdaterState } from '../app/updater'
 import { useApp, useConnection } from '../app/context'
 import { usePageRead } from '../app/usePageRead'
-import { ActionGroup, Empty, Modal, PageTitle, Panel, PanelHeading } from '../components/ui'
+import { ActionGroup, Empty, Modal, PageTitle, Panel, PanelBody, PanelHeading } from '../components/ui'
 import { LoadBoundary } from '../components/ui/load-boundary'
+import { Switch } from './settings-ui/switch'
 import { localeForLanguage, type UiKey } from '../i18n'
 import './Updater.css'
 
@@ -27,12 +28,31 @@ const states: Record<string, UiKey> = {idle: 'updater.state.idle', android: 'upd
 export function Updater() {
   const {data, error: statusError, refresh} = useOutletContext<UpdaterState>()
   const {ui} = useApp()
+  const navigate = useNavigate()
   const connection = useConnection()
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [confirmMismatch, setConfirmMismatch] = useState(false)
   const [copiedSha, setCopiedSha] = useState('')
+  const [mcEnabled, setMcEnabled] = useState(Boolean(data?.mirrorChyanEnabled))
+  const [mcSaving, setMcSaving] = useState(false)
+  useEffect(() => {
+    if (data?.mirrorChyanEnabled !== undefined) setMcEnabled(data.mirrorChyanEnabled)
+  }, [data?.mirrorChyanEnabled])
   const local = data?.localHead, upstream = data?.upstreamHead
+  async function toggleMirrorChyan(nextEnabled: boolean) {
+    setMcEnabled(nextEnabled)
+    setMcSaving(true); setError('')
+    try {
+      await api.request('settings.patch', {values: {UseMirrorChyan: nextEnabled}})
+      refresh()
+    } catch (err) {
+      setMcEnabled(!nextEnabled)
+      setError((err as Error).message)
+    } finally {
+      setMcSaving(false)
+    }
+  }
   async function act(method: 'updater.fetch' | 'updater.apply' | 'updater.cancel') {
     setBusy(true); setError('')
     try {await api.request(method, {}); refresh()}
@@ -44,9 +64,9 @@ export function Updater() {
     setCopiedSha(sha)
     window.setTimeout(() => setCopiedSha(value => value === sha ? '' : value), 1500)
   }
-  // SHA 不匹配时更新会重置掉本地独有的提交，先弹窗确认再执行。
+  // SHA 不匹配时更新会重置掉本地独有的提交，先弹窗确认再执行（Mirror 酱模式不弹窗）。
   function requestUpdate() {
-    if (data?.shaMismatch) setConfirmMismatch(true)
+    if (data?.shaMismatch && !data?.mirrorChyanEnabled) setConfirmMismatch(true)
     else void act('updater.apply')
   }
   const disabled = busy || connection !== 'ready' || !data || data.busy
@@ -74,8 +94,8 @@ export function Updater() {
             <div><h2 role="heading" aria-level={2}>{label}</h2></div>
             {isLocal && <div className="update-summary">
               <span className={data.available ? 'update-available' : ''}>{data.busy ? <RefreshCw size={15} className="spin"/> : data.state === 'failed' || !upstream ? <CircleAlert size={15}/> : <Check size={15}/>} {statusLabel}</span>
-              {data.ahead > 0 && <span title={ui('updater.localAhead')}><ArrowUp size={14}/>{data.ahead}</span>}
-              {data.behind > 0 && <span title={ui('updater.localBehind')}><ArrowDown size={14}/>{data.behind}</span>}
+              {!data.mirrorChyanEnabled && data.ahead > 0 && <span title={ui('updater.localAhead')}><ArrowUp size={14}/>{data.ahead}</span>}
+              {!data.mirrorChyanEnabled && data.behind > 0 && <span title={ui('updater.localBehind')}><ArrowDown size={14}/>{data.behind}</span>}
             </div>}
           </div>
           <div className="head-sha-row">
@@ -86,9 +106,23 @@ export function Updater() {
           </div>
         </Panel>)}
       </div>
-      {data.shaMismatch ? <p className="mismatch-note" role="alert"><TriangleAlert size={15}/><span>{ui('updater.shaMismatch.banner')}</span></p>
-        : data.ahead > 0 && <p className="muted">{ui('updater.aheadCommits', {count: data.ahead})}</p>}
-      {!data.managedByAndroid && <CommitList key={JSON.stringify([local, upstream])} local={local} upstream={upstream} branch={data.branch}/>}
+      {!data.mirrorChyanEnabled && (data.shaMismatch ? <p className="mismatch-note" role="alert"><TriangleAlert size={15}/><span>{ui('updater.shaMismatch.banner')}</span></p>
+        : data.ahead > 0 && <p className="muted">{ui('updater.aheadCommits', {count: data.ahead})}</p>)}
+      {!data.managedByAndroid && <Panel className="mirrorchyan-panel">
+        <PanelHeading
+          title={ui('updater.mirrorchyan.title')}
+          actions={<div className="mirrorchyan-head-actions">
+            <a className="mirrorchyan-link" href="https://mirrorchyan.com?source=azurpilot_updater" target="_blank" rel="noreferrer">{ui('updater.mirrorchyan.getCdk')}<ExternalLink size={12}/></a>
+            <Switch aria-label={ui('updater.mirrorchyan.title')} checked={mcEnabled} disabled={mcSaving || connection !== 'ready'} onCheckedChange={next => void toggleMirrorChyan(next)}/>
+          </div>}
+        />
+        <PanelBody className="mirrorchyan-body">
+          <div className="mirrorchyan-row">
+            <button type="button" className="button secondary" onClick={() => navigate('/settings')}><Settings size={14}/>{ui('updater.mirrorchyan.openSettings')}</button>
+          </div>
+        </PanelBody>
+      </Panel>}
+      {!data.managedByAndroid && !data.mirrorChyanEnabled && <CommitList key={JSON.stringify([local, upstream])} local={local} upstream={upstream} branch={data.branch}/>}
       {confirmMismatch && <Modal title={ui('updater.shaMismatch.title')} onClose={() => setConfirmMismatch(false)}>
         <p>{ui('updater.shaMismatch.body', {count: data?.ahead ?? 0})}</p>
         <ul className="mismatch-reasons">
