@@ -414,6 +414,8 @@ class DockScan(Dock):
                 if merger.motion_hint_used:
                     logger.attr('重复卡片位移核验', f'{moved:+d}px，已结合独立滑块运动确认')
                 motion.accept(thumb, moved, hinted=merger.motion_hint_used)
+                # 第三排卡片的星级行在对齐帧下沿之外，拖动途中的稳定帧补读
+                merger.fill_stars(self.device.image)
                 last_drag = None
                 if moved:
                     progress.reset()

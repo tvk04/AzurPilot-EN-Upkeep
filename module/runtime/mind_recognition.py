@@ -814,6 +814,29 @@ class ScanMerger:
         self.previous = pixels.copy()
         return shift
 
+    def fill_stars(self, image):
+        """已记录卡位尚无星级时，按当前位移在本帧补读星级。
+
+        扫描三排对齐时第三排的星级行恰在画面下沿之外；下一页拖动途中的稳定帧里
+        这些卡片已上移到画面中部，按累计位移换算位置后补读，不改变滚动与合并逻辑。
+
+        Returns:
+            int: 本帧补读到星级的卡位数。
+        """
+        pixels = np.asarray(image)
+        filled = 0
+        for card, absolute_y in self.slots:
+            ship = card.ship
+            group = ship.get('group_type')
+            if 'full_star' in ship or not group or ship.get('review'):
+                continue
+            stars = card_stars(pixels, card.x, absolute_y - self.offset)
+            star_max = ship_star_max(group) if stars else None
+            if star_max and stars <= star_max:
+                ship['full_star'] = stars == star_max
+                filled += 1
+        return filled
+
     def add(self, image, cards):
         shift = self.advance(image)
         offset = self.offset
