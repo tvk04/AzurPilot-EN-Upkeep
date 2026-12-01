@@ -364,6 +364,53 @@ def aircraft_icon(pixels, x, y):
     return cv2.minMaxLoc(cv2.matchTemplate(white, _aircraft_icon(), cv2.TM_CCOEFF_NORMED))[1] >= .85
 
 
+# 卡面星级：金色星为已突破，暗色星为未突破。实机 EN 船坞（29/11–30/11/2026）金星填充色
+# HSV 色相 19–29、饱和度 70–175、亮度 ≥215；暗星为蓝灰（色相约 124、亮度约 84）。
+# 相邻星间距 11–16 px；卡框金色装饰可能在首星左侧约 30 px，按等距连续的一段计数。
+STAR_ROW = (180, 216)
+STAR_COLUMNS = (-8, 152)
+
+
+def card_stars(pixels, x, y):
+    """读取卡片已突破（金色）的星数；星级行不在画面内或无法确认时返回 None。"""
+    top, bottom = y + STAR_ROW[0], y + STAR_ROW[1]
+    left, right = x + STAR_COLUMNS[0], x + STAR_COLUMNS[1]
+    if top < 0 or bottom > pixels.shape[0] or left < 0 or right > pixels.shape[1]:
+        return None
+    hsv = cv2.cvtColor(np.ascontiguousarray(pixels[top:bottom, left:right]), cv2.COLOR_RGB2HSV)
+    gold = ((hsv[..., 0] >= 19) & (hsv[..., 0] <= 29) & (hsv[..., 1] >= 70) & (hsv[..., 1] <= 175)
+            & (hsv[..., 2] >= 215)).astype(np.uint8)
+    count, _, stats, centers = cv2.connectedComponentsWithStats(gold, connectivity=4)
+    blobs = [(float(centers[i][0]), float(centers[i][1])) for i in range(1, count)
+             if 25 <= stats[i][4] <= 140 and 5 <= stats[i][2] <= 14 and 5 <= stats[i][3] <= 14]
+    if not blobs:
+        return None
+    middle = float(np.median([cy for _, cy in blobs]))
+    row = sorted(cx for cx, cy in blobs if abs(cy - middle) <= 3)
+    best, current = [], []
+    for cx in row:
+        if current and not 11 <= cx - current[-1] <= 16:
+            current = []
+        current.append(cx)
+        if len(current) > len(best):
+            best = list(current)
+    return len(best) or None
+
+
+@lru_cache(maxsize=1)
+def _star_max():
+    import json
+    from pathlib import Path
+    data = json.loads((Path(__file__).parents[2] / 'assets/ship/ship_data.json').read_text(encoding='utf-8'))
+    return {row['group_type']: row['star_max'] for ship_id, row in data.items()
+            if row.get('star_max') and row.get('group_type') and int(ship_id) % 10 == 1}
+
+
+def ship_star_max(group_type):
+    """群组的满破星数（共享舰船资料的 star_max）；未收录返回 None。"""
+    return _star_max().get(group_type)
+
+
 def recognize_cards(image, source='', *, name_ocr=None, level_ocr=None, row_origins=None, identity=None,
                     card_layout=None, card_boxes=None):
     """用物理卡框或原生截图网格读取舰船，复用名单与等级校验。"""
@@ -581,6 +628,11 @@ def recognize_cards(image, source='', *, name_ocr=None, level_ocr=None, row_orig
         ship = dict(name=name[:100], level=value, rarity=info['rarity'] if info else frame_rarities[index],
                     base_rarity=base_rarity, review=review,
                     source='；'.join([source, *notes]).strip('；')[:200])
+        stars = card_stars(pixels, x, y) if info and info.get('group_type') else None
+        star_max = ship_star_max(info['group_type']) if stars else None
+        if star_max and stars <= star_max:
+            # 卡面星级与资料上限一致才是满破；读不到星级时不写入，沿用等级规则与人工记录
+            ship['full_star'] = stars == star_max
         if identity is not None:
             ship.update(group_type=info['group_type'] if info else None,
                         type=info['type'] if info else None,
