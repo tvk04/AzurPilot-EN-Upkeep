@@ -1,80 +1,74 @@
-"""Dock cards: count gold (limit-broken) stars and mark a ship max-limit-broken only when gold = star_max.
+"""Real star strips and scan-pass selection through DockScan's entry point."""
 
-Fixtures are the star row of real dock cards (x - 8, y + 180, x + 152, y + 216) from a live EN dock
-(29/11-30/11/2026); the star row looks the same on every server. Names give the expected count:
-gold stars "of" the ship's star_max.
-"""
-import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import numpy as np
+import pytest
+from PIL import Image
 
-from module.base.utils import load_image
-from module.runtime.mind_recognition import STAR_COLUMNS, STAR_ROW, Card, ScanMerger, card_stars, ship_star_max
+from module.retire.dock_card_grid import CardBox
+from module.retire.dock_scan import DockScan
+from module.retire.dock_stars import read_stars
+from module.runtime.fleet_tech import full_star_state
 
-FIXTURES = Path(__file__).parent / 'fixtures' / 'dock_stars'
-X, Y = 400, 200
-
-
-def card(name):
-    image = np.zeros((720, 1280, 3), dtype=np.uint8)
-    strip = load_image(str(FIXTURES / f'{name}.png'))
-    image[Y + STAR_ROW[0]:Y + STAR_ROW[1], X + STAR_COLUMNS[0]:X + STAR_COLUMNS[1]] = strip
-    return image
+FIXTURES = Path(__file__).parent / 'fixtures/dock_attributes'
 
 
-class CardStarsTest(unittest.TestCase):
-    def test_gold_stars_are_counted(self):
-        for name, stars in [('laffey_ii_6of6', 6), ('hindenburg_5of6', 5), ('universal_bulin_4of4', 4),
-                            ('lopiniatre_2of5', 2), ('urakaze_2of5', 2)]:
-            with self.subTest(card=name):
-                self.assertEqual(card_stars(card(name), X, Y), stars)
-
-    def test_gold_frame_ornament_is_not_a_star(self):
-        # the gold ornament left of the first star sits ~30 px away, not at star spacing
-        self.assertEqual(card_stars(card('anchorage_6of6_frame_ornament'), X, Y), 6)
-
-    def test_star_row_outside_the_screen_is_unknown(self):
-        image = card('laffey_ii_6of6')
-        self.assertIsNone(card_stars(image, X, 720 - STAR_ROW[1] + 1))
-        self.assertIsNone(card_stars(np.zeros((720, 1280, 3), dtype=np.uint8), X, Y))
-
-    def test_star_max_from_ship_data(self):
-        self.assertEqual(ship_star_max(10151), 6)    # Laffey II
-        self.assertEqual(ship_star_max(10000), 4)    # Universal Bulin
-        self.assertEqual(ship_star_max(20121), 5)    # Javelin
-        self.assertIsNone(ship_star_max(99999999))
+@pytest.mark.parametrize(('fixture', 'stars', 'maximum'), [('full', 6, 6), ('partial', 2, 5)])
+def test_star_templates_with_small_card_offsets(fixture, stars, maximum):
+    strip = np.asarray(Image.open(FIXTURES / f'stars-{fixture}.png').convert('RGB'))
+    pixels = np.zeros((220, 146, 3), dtype=np.uint8)
+    for dx, dy in ((0, 0), (-2, -2), (2, 2)):
+        pixels.fill(0)
+        pixels[179 + dy:215 + dy, 20 + dx:125 + dx] = strip
+        actual = read_stars(pixels, CardBox(0, 0, (0, 0, 146, 208)))
+        assert actual == dict(stars=stars, max_stars=maximum, full_star=stars == maximum)
 
 
-
-class FillStarsTest(unittest.TestCase):
-    """Aligned scan pages put the third row at y ~529, whose stars sit just below the screen; the next
-    page's in-between frames show those cards higher up, where their stars are read."""
-    def test_third_row_stars_are_read_from_a_later_frame(self):
-        merger = ScanMerger(group_identity=True)
-        laffey = Card(X, 529, 1, dict(name='拉菲II', group_type=10151, level=125, review=False))
-        bulin = Card(X, 529, 2, dict(name='泛用型布里', group_type=10000, level=1, review=False))
-        unknown = Card(X, 529, 3, dict(name='待核对舰船', group_type=None, level=0, review=True))
-        merger.slots = [[laffey, 529], [bulin, 529 + 227], [unknown, 529]]
-        # aligned frame: star rows below the screen, nothing is read
-        merger.offset = 0
-        self.assertEqual(merger.fill_stars(np.zeros((720, 1280, 3), dtype=np.uint8)), 0)
-        self.assertNotIn('full_star', laffey.ship)
-        # after a drag of 329 px the Laffey card sits at y=200 and shows 6 of 6
-        merger.offset = 529 - Y
-        self.assertEqual(merger.fill_stars(card('laffey_ii_6of6')), 1)
-        self.assertIs(laffey.ship['full_star'], True)
-        self.assertNotIn('full_star', bulin.ship)
-        self.assertNotIn('full_star', unknown.ship)
-
-    def test_known_star_state_is_not_overwritten(self):
-        merger = ScanMerger(group_identity=True)
-        ship = dict(name='拉菲II', group_type=10151, level=125, review=False, full_star=False)
-        merger.slots = [[Card(X, Y, 1, ship), Y]]
-        merger.offset = 0
-        self.assertEqual(merger.fill_stars(card('laffey_ii_6of6')), 0)
-        self.assertIs(ship['full_star'], False)
+def test_no_star_evidence_marks_only_the_card_for_review():
+    pixels = np.zeros((220, 146, 3), dtype=np.uint8)
+    actual = read_stars(pixels, CardBox(0, 0, (0, 0, 146, 208)))
+    assert actual['review'] is True
+    assert 'stars' not in actual and 'full_star' not in actual
 
 
-if __name__ == '__main__':
-    unittest.main()
+@pytest.mark.parametrize(('attributes', 'skills', 'pages'), [
+    (True, True, [0, 1, 2, 3]), (True, False, [0, 1, 2]),
+    (False, True, [0, 3]), (False, False, [0]),
+])
+def test_selected_passes_are_the_only_pages_captured(attributes, skills, pages):
+    scanner = DockScan.__new__(DockScan)
+    scanner.config = SimpleNamespace(Dock_ScanAttributes=attributes, Dock_ScanSkills=skills)
+    scanner.device = Mock()
+    scanner._attribute_set = Mock()
+    recorded = []
+    pixels = np.zeros((220, 146, 3), dtype=np.uint8)
+    box = CardBox(0, 0, (0, 0, 146, 208))
+
+    def capture():
+        recorded.append(scanner._attribute_set.call_args.args[0])
+        return pixels
+
+    def identity(*_):
+        scanner._scan_slots = [{'name': '拉菲', 'review': False}]
+
+    scanner._capture_dock, scanner._scan_panorama = capture, identity
+    with patch('module.retire.dock_scan.find_card_boxes', return_value=[box]), \
+            patch('module.retire.dock_scan.find_detail_boxes', return_value=[box]), \
+            patch('module.retire.dock_scan.read_stars', return_value=dict(stars=2, max_stars=5, full_star=False)), \
+            patch('module.retire.dock_scan.read_attributes', return_value=[dict(base_stats={'cannon': 6})]), \
+            patch('module.retire.dock_scan.read_skills', return_value=[dict(skills=[3])]):
+        scanner._scan_continuous(Mock(), Mock(), 1)
+    assert recorded == pages
+    [ship] = scanner._scan_slots
+    assert (ship['stars'], ship['max_stars'], ship['full_star']) == (2, 5, False)
+    assert ('base_stats' in ship) is attributes
+    assert ('skills' in ship) is skills
+
+
+def test_measured_full_star_is_kept_even_when_a_level_rule_would_guess_differently():
+    assert full_star_state(dict(level=1, stars=6, max_stars=6, full_star=True)) is True
+    assert full_star_state(dict(level=125, group_type=10117, stars=2, max_stars=5, full_star=False)) is False
+    assert full_star_state(dict(level=1, full_star=True)) is False

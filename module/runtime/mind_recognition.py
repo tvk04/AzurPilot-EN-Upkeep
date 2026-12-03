@@ -216,6 +216,19 @@ def _fleet_label():
     return np.array(Image.open(Path(__file__).parents[2] / 'assets/ship/dock_fleet_label.png').convert('L'))
 
 
+@lru_cache(maxsize=4)
+def _fleet_reader(language):
+    """上传截图使用独立的区服模板，不改动调度器共享的资源状态。"""
+    from module.base.template import Template
+    from module.base.resource import Resource
+    from module.retire.scanner import FleetScanner
+    reader = FleetScanner()
+    reader.templates = {Template(file=Resource.parse_property(template.raw_file, language)): fleet
+                        for template, fleet in reader.templates.items()}
+    reader.language = language
+    return reader
+
+
 def _fleet_number(binary, reader, region=None):
     """比较全部编号模板；拒绝相近候选，避免首个过线模板抢先返回。"""
     scores = sorted((cv2.minMaxLoc(cv2.matchTemplate(binary, template.image, cv2.TM_CCOEFF_NORMED))[1], fleet)
@@ -226,18 +239,18 @@ def _fleet_number(binary, reader, region=None):
     if best - scores[-2][0] >= .05:
         return fleet
     if region is not None and {fleet, scores[-2][1]} == {5, 6}:
-        return _fleet_badge_5_or_6(region)
+        return _fleet_badge_5_or_6(region, getattr(reader, 'language', None))
     return -1
 
 
-def _fleet_badge_5_or_6(region):
+def _fleet_badge_5_or_6(region, language=None):
     """国际服 5/6 号数字字形过近，仅在二者相持时用徽章底色区分。
 
     实机 EN 船坞：5 号为橙色徽章（HSV 色相 12–13），6 号为红色徽章（色相 2–3）。
     国服保持原有的拒绝逻辑；色相不集中时仍返回 -1 待核对。
     """
     import module.config.server as server
-    if server.server == 'cn':
+    if (language or server.server) != 'en':
         return -1
     hsv = cv2.cvtColor(region, cv2.COLOR_RGB2HSV)
     hue = hsv[..., 0][(hsv[..., 1] > 90) & (hsv[..., 2] > 120)]
@@ -364,55 +377,8 @@ def aircraft_icon(pixels, x, y):
     return cv2.minMaxLoc(cv2.matchTemplate(white, _aircraft_icon(), cv2.TM_CCOEFF_NORMED))[1] >= .85
 
 
-# 卡面星级：金色星为已突破，暗色星为未突破。实机 EN 船坞（29/11–30/11/2026）金星填充色
-# HSV 色相 19–29、饱和度 70–175、亮度 ≥215；暗星为蓝灰（色相约 124、亮度约 84）。
-# 相邻星间距 11–16 px；卡框金色装饰可能在首星左侧约 30 px，按等距连续的一段计数。
-STAR_ROW = (180, 216)
-STAR_COLUMNS = (-8, 152)
-
-
-def card_stars(pixels, x, y):
-    """读取卡片已突破（金色）的星数；星级行不在画面内或无法确认时返回 None。"""
-    top, bottom = y + STAR_ROW[0], y + STAR_ROW[1]
-    left, right = x + STAR_COLUMNS[0], x + STAR_COLUMNS[1]
-    if top < 0 or bottom > pixels.shape[0] or left < 0 or right > pixels.shape[1]:
-        return None
-    hsv = cv2.cvtColor(np.ascontiguousarray(pixels[top:bottom, left:right]), cv2.COLOR_RGB2HSV)
-    gold = ((hsv[..., 0] >= 19) & (hsv[..., 0] <= 29) & (hsv[..., 1] >= 70) & (hsv[..., 1] <= 175)
-            & (hsv[..., 2] >= 215)).astype(np.uint8)
-    count, _, stats, centers = cv2.connectedComponentsWithStats(gold, connectivity=4)
-    blobs = [(float(centers[i][0]), float(centers[i][1])) for i in range(1, count)
-             if 25 <= stats[i][4] <= 140 and 5 <= stats[i][2] <= 14 and 5 <= stats[i][3] <= 14]
-    if not blobs:
-        return None
-    middle = float(np.median([cy for _, cy in blobs]))
-    row = sorted(cx for cx, cy in blobs if abs(cy - middle) <= 3)
-    best, current = [], []
-    for cx in row:
-        if current and not 11 <= cx - current[-1] <= 16:
-            current = []
-        current.append(cx)
-        if len(current) > len(best):
-            best = list(current)
-    return len(best) or None
-
-
-@lru_cache(maxsize=1)
-def _star_max():
-    import json
-    from pathlib import Path
-    data = json.loads((Path(__file__).parents[2] / 'assets/ship/ship_data.json').read_text(encoding='utf-8'))
-    return {row['group_type']: row['star_max'] for ship_id, row in data.items()
-            if row.get('star_max') and row.get('group_type') and int(ship_id) % 10 == 1}
-
-
-def ship_star_max(group_type):
-    """群组的满破星数（共享舰船资料的 star_max）；未收录返回 None。"""
-    return _star_max().get(group_type)
-
-
 def recognize_cards(image, source='', *, name_ocr=None, level_ocr=None, row_origins=None, identity=None,
-                    card_layout=None, card_boxes=None):
+                    card_layout=None, card_boxes=None, language=None):
     """用物理卡框或原生截图网格读取舰船，复用名单与等级校验。"""
     from module.ocr.al_ocr import AlOcr, OcrSettings
     from module.retire.dock import CARD_GRIDS
@@ -421,7 +387,7 @@ def recognize_cards(image, source='', *, name_ocr=None, level_ocr=None, row_orig
     # 连续扫描不逐字图写盘；需要诊断时可显式传入保留调试图的识别器。
     name_ocr = name_ocr or AlOcr(name='ppocr_v6', settings=settings, save_debug_images=False)
     level_ocr = level_ocr or AlOcr(name='azur_lane', settings=settings, save_debug_images=False)
-    _, _, fleet_reader = _scanners()
+    fleet_reader = _fleet_reader(language) if language else _scanners()[2]
     level_reader = dock_level_reader()
     regions = []
     if card_boxes is None:
@@ -628,11 +594,6 @@ def recognize_cards(image, source='', *, name_ocr=None, level_ocr=None, row_orig
         ship = dict(name=name[:100], level=value, rarity=info['rarity'] if info else frame_rarities[index],
                     base_rarity=base_rarity, review=review,
                     source='；'.join([source, *notes]).strip('；')[:200])
-        stars = card_stars(pixels, x, y) if info and info.get('group_type') else None
-        star_max = ship_star_max(info['group_type']) if stars else None
-        if star_max and stars <= star_max:
-            # 卡面星级与资料上限一致才是满破；读不到星级时不写入，沿用等级规则与人工记录
-            ship['full_star'] = stars == star_max
         if identity is not None:
             ship.update(group_type=info['group_type'] if info else None,
                         type=info['type'] if info else None,
@@ -839,29 +800,6 @@ class ScanMerger:
         self.offset += shift
         self.previous = pixels.copy()
         return shift
-
-    def fill_stars(self, image):
-        """已记录卡位尚无星级时，按当前位移在本帧补读星级。
-
-        扫描三排对齐时第三排的星级行恰在画面下沿之外；下一页拖动途中的稳定帧里
-        这些卡片已上移到画面中部，按累计位移换算位置后补读，不改变滚动与合并逻辑。
-
-        Returns:
-            int: 本帧补读到星级的卡位数。
-        """
-        pixels = np.asarray(image)
-        filled = 0
-        for card, absolute_y in self.slots:
-            ship = card.ship
-            group = ship.get('group_type')
-            if 'full_star' in ship or not group or ship.get('review'):
-                continue
-            stars = card_stars(pixels, card.x, absolute_y - self.offset)
-            star_max = ship_star_max(group) if stars else None
-            if star_max and stars <= star_max:
-                ship['full_star'] = stars == star_max
-                filled += 1
-        return filled
 
     def add(self, image, cards):
         shift = self.advance(image)
